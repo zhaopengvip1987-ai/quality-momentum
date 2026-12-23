@@ -71,7 +71,9 @@ def log(msg: str) -> None:
 # Market data (predicted.gg serves no quotes; Yahoo chart API is the feed)
 # --------------------------------------------------------------------------
 
-def yahoo_series(symbol: str, range_: str, interval: str) -> tuple[list[float], float | None]:
+def yahoo_series(
+    symbol: str, range_: str, interval: str
+) -> tuple[list[float], float | None, float | None]:
     url = (
         f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
         f"?interval={interval}&range={range_}"
@@ -82,13 +84,21 @@ def yahoo_series(symbol: str, range_: str, interval: str) -> tuple[list[float], 
     result = doc["chart"]["result"][0]
     closes = [c for c in result["indicators"]["quote"][0]["close"] if c]
     prev = result["meta"].get("chartPreviousClose") or result["meta"].get("previousClose")
-    return closes, (float(prev) if prev else None)
+    quote_time = result["meta"].get("regularMarketTime")
+    return closes, (float(prev) if prev else None), (float(quote_time) if quote_time else None)
+
+
+def is_stale(quote_epoch: float | None, now_epoch: float, max_age_sec: int = 1200) -> bool:
+    """True when the price feed is too old to trade on during a session."""
+    if quote_epoch is None:
+        return True
+    return now_epoch - quote_epoch > max_age_sec
 
 
 def market_context() -> dict:
     """Trend, volatility and intraday drawdown inputs from SPY."""
-    daily, _ = yahoo_series("SPY", "3mo", "1d")
-    intraday, prev_close = yahoo_series("SPY", "1d", "5m")
+    daily, _, _ = yahoo_series("SPY", "3mo", "1d")
+    intraday, prev_close, quote_time = yahoo_series("SPY", "1d", "5m")
     last = intraday[-1] if intraday else daily[-1]
     sma20 = statistics.fmean(daily[-20:]) if len(daily) >= 20 else statistics.fmean(daily)
     rets = [math.log(daily[i] / daily[i - 1]) for i in range(max(1, len(daily) - 20), len(daily))]
@@ -99,6 +109,7 @@ def market_context() -> dict:
         "above_sma20": last > sma20,
         "vol_ann": vol_ann,
         "day_change": day_change,
+        "quote_time": quote_time,
     }
 
 
@@ -119,7 +130,7 @@ def exposure_scale(ctx: dict) -> float:
 def last_prices(symbols: list[str]) -> dict[str, float]:
     prices = {}
     for sym in symbols:
-        closes, _ = yahoo_series(sym, "1d", "5m")
+        closes, _, _ = yahoo_series(sym, "1d", "5m")
         if closes:
             prices[sym] = closes[-1]
     return prices
@@ -192,6 +203,10 @@ class State:
 
 def rebalance(venue: Venue, state: State, commit8: str, ramp: float, dry: bool) -> None:
     ctx = market_context()
+    if is_stale(ctx.get("quote_time"), time.time()):
+        # Never trade on a stale feed: raise so the slot retries shortly
+        # instead of sizing orders from yesterday's prices.
+        raise RuntimeError(f"stale SPY quote (quote_time={ctx.get('quote_time')})")
     scale = exposure_scale(ctx) * ramp
     log(
         f"SPY {ctx['spy_last']:.2f} day {ctx['day_change']:+.2%} "

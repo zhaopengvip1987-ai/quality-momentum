@@ -4,7 +4,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from bind import bind_nonce
-from bot import BASE_WEIGHTS, due_slot, exposure_scale
+from bot import BASE_WEIGHTS, due_slot, exposure_scale, is_stale
 
 ET = ZoneInfo("America/New_York")
 
@@ -49,6 +49,12 @@ def test_no_slot_on_christmas_or_weekend():
 def test_early_close_day_has_two_slots():
     now = datetime(2026, 12, 24, 12, 45, tzinfo=ET)
     assert due_slot(now, ["2026-12-24T10:00"]) == ("2026-12-24T12:30", 1.0)
+
+
+def test_stale_quote_guard():
+    assert is_stale(None, 1_000_000) is True
+    assert is_stale(1_000_000 - 600, 1_000_000) is False
+    assert is_stale(1_000_000 - 3600, 1_000_000) is True
 
 
 def test_bind_nonce_shape():
